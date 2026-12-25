@@ -6,6 +6,26 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Changed (graphics, animation and sound, 2026-12-25)
+- Court lighting is computed at start-up (radiosity light maps) instead of
+  real-time lamps; the players are lit by an environment map of the same room.
+- Lacquered floor that reflects the court and the players, new maple texture
+  without the visible seam, crisp painted lines, plaster with ball marks, a
+  tin with the game's name, eight ceiling panels, a dim crowd outside the glass.
+- The glass back wall no longer hides the play (the wide grey fins are gone,
+  the out line is faint).
+- Kits painted in 3D: clean panels and stripes (they were ragged), number on
+  the back, cloth folds; separate skin tones.
+- Strokes accelerate through the ball with the hips leading and the racket
+  last; flexible spine and neck, shoulder blades, toes; leaning into starts
+  and stops; arms swing against the legs; the server holds the ball; the
+  winner of a rally makes a fist, the loser drops the shoulders.
+- Ball streak in the hitter's colour, squash and stretch, dust, marks that
+  stay on the walls, contact shadows under the feet, a light camera kick.
+- Sound: court reverb, applause after longer rallies.
+- Drawing quality adapts to the device.
+- Dev tool `dev/sheet.js`: contact sheets of the running game.
+
 ### Changed (footfalls, split step, T and corners, 2026-11-01)
 - Runs are now discrete footfalls driven by the distance the hips cover: from
   the T a ball is reached in 2-4 footfalls, the last one the lunge on the

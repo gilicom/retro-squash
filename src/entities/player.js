@@ -73,6 +73,9 @@ export class Player {
     this.swingSide = 1;
     /** Running animation phase (radians). */
     this.runPhase = 0;
+    /** What the animation should express between rallies: serving, or the result of the last rally. */
+    /** @type {null|'serve'|'won'|'lost'} */
+    this.mood = null;
     /** When true the player stays where they are (e.g. the server before serving). */
     this.frozen = false;
   }

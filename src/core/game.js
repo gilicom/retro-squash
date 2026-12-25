@@ -95,6 +95,7 @@ export class Game {
       const won = decision.winner === 0;
       ui.message(`${ui.t(`reason_${decision.reason}`)}  ·  ${ui.t(won ? 'pointYou' : 'pointCpu')}`);
       if (won) this.sound.pointWon(); else this.sound.pointLost();
+      if (m.rallyHits >= 4) this.sound.applause(Math.min(1, m.rallyHits / 18));
       ui.updateScore(m.referee.getScore());
       const st = this.stats;
       if (st) { st.rallies++; st.longestRally = Math.max(st.longestRally, st.hits); st.hits = 0; }

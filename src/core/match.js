@@ -69,7 +69,7 @@ export class Match {
     this.players = [this.human, this.cpu];
     this.referee = new Referee({ bestOf: this.bestOf });
 
-    /** Transient visual effects, consumed by the renderer. */
+    /** Visual effects since the last frame ({x,y,z,kind:'mark'|'floor'|'ring',speed}), consumed by the renderer. */
     this.effects = [];
     /** @type {'idle'|'serve'|'rally'|'point'|'gameover'|'matchover'} */
     this.state = 'idle';
@@ -136,6 +136,9 @@ export class Match {
     server.frozen = true;
     receiver.place(side === 'R' ? COURT.W * 0.25 : COURT.W * 0.75, 7.6);
     receiver.frozen = false;
+    server.mood = 'serve';
+    server.swingSide = side === 'R' ? -1 : 1;
+    receiver.mood = null;
     const hand = this.handPosition(server, side);
     this.ball.reset(hand.x, hand.y, hand.z);
     this.armed = null;
@@ -170,6 +173,7 @@ export class Match {
     this.ball.trail.length = 0;
     this.rallyHits = 0;
     server.frozen = false;
+    server.mood = null;
     server.startSwing(dir);
     this.state = 'rally';
     this.rallyClock = 0;
@@ -272,9 +276,10 @@ export class Match {
       this.accumulator -= PHYSICS.STEP;
       this.ball.step(PHYSICS.STEP, (type, info) => {
         if (type === 'frontwall' || type === 'sidewall' || type === 'backwall') {
-          this.effects.push({ x: info.x, y: info.y, z: info.z, age: 0, life: 0.9, kind: 'mark', color: 'rgba(60,60,60,ALPHA)' });
+          this.effects.push({ x: info.x, y: info.y, z: info.z, kind: 'mark', speed: info.speed });
           this.emit('wall', { type, info });
         } else if (type === 'floor') {
+          this.effects.push({ x: info.x, y: info.y, z: info.z, kind: 'floor', speed: info.speed });
           this.emit('floor', { info });
         }
       });
@@ -303,10 +308,11 @@ export class Match {
     this.ball.step(dt, (type, info) => {
       if (decision) return;
       if (type === 'frontwall' || type === 'sidewall' || type === 'backwall') {
-        this.effects.push({ x: info.x, y: info.y, z: info.z, age: 0, life: 0.9, kind: 'mark', color: 'rgba(60,60,60,ALPHA)' });
+        this.effects.push({ x: info.x, y: info.y, z: info.z, kind: 'mark', speed: info.speed });
         this.emit('wall', { type, info });
       } else if (type === 'floor') {
-        this.emit('floor', { info });
+        this.effects.push({ x: info.x, y: info.y, z: info.z, kind: 'floor', speed: info.speed });
+          this.emit('floor', { info });
       }
       decision = this.referee.onBallEvent(type, info);
     });
@@ -356,7 +362,7 @@ export class Match {
     ball.vx = v.vx; ball.vy = v.vy; ball.vz = v.vz;
     this.referee.onHit(p.index);
     p.startSwing(ball.x - p.x);
-    this.effects.push({ x: ball.x, y: ball.y, z: ball.z, age: 0, life: 0.35, kind: 'ring', color: 'rgba(255,255,255,ALPHA)' });
+    this.effects.push({ x: ball.x, y: ball.y, z: ball.z, kind: 'ring', speed: Math.hypot(v.vx, v.vy, v.vz) });
     this.rallyClock = 0;
     this.emit('hit', { player: p.index, shot, ball: { x: ball.x, y: ball.y, z: ball.z } });
   }
@@ -366,6 +372,8 @@ export class Match {
     this.state = 'point';
     this.timer = POINT_PAUSE;
     this.returnToT = false;
+    this.players[decision.winner].mood = 'won';
+    this.players[decision.loser].mood = 'lost';
     this.emit('rallyEnd', { decision });
   }
 

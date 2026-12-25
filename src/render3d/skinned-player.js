@@ -12,6 +12,10 @@
  * the right hand bone with the correction that makes it line up with the
  * solver's racket.
  *
+ * What the solver keeps rigid is spread over the bones a body has: the trunk's lean and twist
+ * runs up the three spine bones and the neck, the shoulder blades follow a raised or reaching
+ * arm, the toes stay flat while the heel lifts, and before a serve the free hand holds the ball.
+ *
  * Works with any character on the standard Mixamo rig (bones named
  * `mixamorig<Name>`), such as the three.js Xbot test mannequin or a Mixamo /
  * Ready Player Me human. The character must be exported in a T-pose; the
@@ -22,6 +26,7 @@ import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js';
 import { clone as cloneSkeleton } from 'three/examples/jsm/utils/SkeletonUtils.js';
 import { PlayerModel } from './player3d.js';
 import { makeRacket } from './racket-model.js';
+import { kitMaterial } from './kit-material.js';
 
 const cache = new Map();
 
@@ -145,7 +150,7 @@ export class SkinnedPlayer {
   /**
    * @param {import('three/examples/jsm/loaders/GLTFLoader.js').GLTF} gltf loaded character
    * @param {number} color team colour (tints an undressed mannequin; the default kit's accent)
-   * @param {{number?:number, hair?:number, kit?:Kit}} [look] kit: see {@link KITS}
+   * @param {{number?:number, hair?:number, kit?:Kit}} [look] kit: see {@link KITS}; skin: tint over the baked skin
    */
   constructor(gltf, color, look = {}) {
     this.root = cloneSkeleton(gltf.scene);
@@ -156,7 +161,7 @@ export class SkinnedPlayer {
     this.root.traverse((o) => { if (o.isBone) this.bones[o.name.replace(/^mixamorig:?/, '')] = o; });
     const b = this.bones;
     const need = ['Hips', 'Spine', 'Head', 'LeftUpLeg', 'LeftLeg', 'LeftFoot', 'LeftToeBase', 'RightUpLeg', 'RightLeg', 'RightFoot', 'RightToeBase',
-      'LeftArm', 'LeftForeArm', 'LeftHand', 'LeftHandMiddle1', 'RightArm', 'RightForeArm', 'RightHand', 'RightHandMiddle1'];
+      'LeftArm', 'LeftForeArm', 'LeftHand', 'LeftHandMiddle1', 'RightArm', 'RightForeArm', 'RightHand', 'RightHandMiddle1', 'Spine1', 'Spine2', 'Neck', 'LeftShoulder', 'RightShoulder'];
     const optional = ['LeftHandThumb1', 'RightHandThumb1', 'LeftHandThumb2', 'RightHandThumb2'];
     for (const n of need) if (!b[n]) throw new Error(`character is missing bone ${n}`);
     this.armature = b.Hips.parent;
@@ -187,7 +192,12 @@ export class SkinnedPlayer {
     this.rest = {
       Hips: frameYZ(UP, FWD_REST, new THREE.Quaternion()),
       Spine: frameYZ(UP, FWD_REST, new THREE.Quaternion()),
+      Spine1: frameYZ(UP, FWD_REST, new THREE.Quaternion()),
+      Spine2: frameYZ(UP, FWD_REST, new THREE.Quaternion()),
+      Neck: frameYZ(UP, FWD_REST, new THREE.Quaternion()),
       Head: frameYZ(UP, FWD_REST, new THREE.Quaternion()),
+      LeftToeBase: frameYZ(UP, FWD_REST, new THREE.Quaternion()),
+      RightToeBase: frameYZ(UP, FWD_REST, new THREE.Quaternion()),
       LeftUpLeg: frameYX(dir('LeftUpLeg', 'LeftLeg'), LEFT_REST, new THREE.Quaternion()),
       LeftLeg: frameYX(dir('LeftLeg', 'LeftFoot'), LEFT_REST, new THREE.Quaternion()),
       RightUpLeg: frameYX(dir('RightUpLeg', 'RightLeg'), LEFT_REST, new THREE.Quaternion()),
@@ -222,6 +232,10 @@ export class SkinnedPlayer {
     // Rest world rotation of every bone (needed when it is not the identity).
     this.restWorld = {};
     for (const n of Object.keys(this.rest)) this.restWorld[n] = b[n].getWorldQuaternion(new THREE.Quaternion());
+    // Shoulder blades at rest, relative to the chest; upper arm and forearm lengths.
+    this.bladeRest = {};
+    for (const side of ['Left', 'Right']) this.bladeRest[side] = this.restWorld.Spine2.clone().invert().multiply(b[`${side}Shoulder`].getWorldQuaternion(new THREE.Quaternion()));
+    this.armLen = [P.LeftArm.distanceTo(P.LeftForeArm), P.LeftForeArm.distanceTo(P.LeftHand)];
 
     // Team colour. A dressed character (kit with vertex colours) keeps its skin,
     // hair and eyes and only swaps the kit's accent (lime in the Blender build)
@@ -237,11 +251,12 @@ export class SkinnedPlayer {
       o.frustumCulled = false;
       const mats = Array.isArray(o.material) ? o.material : [o.material];
       const cloned = mats.map((m) => {
+        if (dressed && /shirt/i.test(m.name)) return kitMaterial('shirt', kit.shirt, kit.shirtAccent, { number: look.number, name: look.name });
+        if (dressed && /shorts/i.test(m.name)) return kitMaterial('shorts', kit.shorts, kit.shortsAccent);
         const c = m.clone();
         if (!dressed) c.color.copy(tint).lerp(new THREE.Color(0xffffff), m.map ? 0.72 : 0.35);
         else if (/hair/i.test(m.name) && look.hair !== undefined) c.color.set(look.hair);
-        else if (m.map && /shirt/i.test(m.name)) c.map = recolourKitMap(m.map, kitColor(kit.shirt), kitColor(kit.shirtAccent));
-        else if (m.map && /shorts/i.test(m.name)) c.map = recolourKitMap(m.map, kitColor(kit.shorts), kitColor(kit.shortsAccent));
+        else if (/skin/i.test(m.name) && look.skin !== undefined) c.color.set(look.skin);   // tints the baked skin map
         else if (m.map && /shoe/i.test(m.name)) c.map = recolourKitMap(m.map, kitColor(kit.shoes), kitColor(kit.shoesAccent));
         else if (m.map && /kit/i.test(m.name)) c.map = recolourKitMap(m.map, kitColor(0x17181c), tint);
         return c;
@@ -279,6 +294,18 @@ export class SkinnedPlayer {
         const bone = b[`${side}HandThumb${j}`];
         if (bone) bone.rotation.set(0, side === 'Right' ? 0.35 : -0.35, grip ? 0.3 : 0.1);
       }
+    }
+
+    // Free-hand fingers: exported pose plus a curl (a fist after a won rally, cupped under the
+    // ball for a serve). The curl axis is the one that takes the fingers to the palm.
+    this.curl = [];
+    const curlAxis = new THREE.Vector3().crossVectors(this.palm.Left.d0, this.palm.Left.n0).normalize();
+    const thumbAxis = new THREE.Vector3().crossVectors(this.palm.Left.lat, this.palm.Left.n0).normalize();   // across the palm
+    for (const finger of ['Thumb', 'Index', 'Middle', 'Ring', 'Pinky']) for (let j = 1; j <= 3; j++) {
+      const bone = b[`LeftHand${finger}${j}`];
+      if (!bone) continue;
+      const axis = (finger === 'Thumb' ? thumbAxis : curlAxis).clone().applyQuaternion(bone.getWorldQuaternion(new THREE.Quaternion()).invert());
+      this.curl.push({ bone, base: bone.quaternion.clone(), axis, max: (finger === 'Thumb' ? [0.5, 0.6, 0.6] : [0.9, 1.15, 0.8])[j - 1] });
     }
 
     // Racket on the right hand: local correction so its world orientation equals the solver's.
@@ -334,14 +361,23 @@ export class SkinnedPlayer {
     const hipsWorld = s.hips.getWorldPosition(new THREE.Vector3());
     this._axes(s.hips, y, z);
     z.negate(); // solver faces -z
-    desired.set('Hips', this._desired('Hips', frameYZ(y, z, new THREE.Quaternion()), new THREE.Quaternion()));
+    const fHips = frameYZ(y, z, new THREE.Quaternion());
     b.Hips.position.copy(this.armature.worldToLocal(hipsWorld.clone()));
 
-    // Spine from the torso, head from the head group.
+    // Trunk from the torso, neck and head from the head group.
     this._axes(s.torso, y, z); z.negate();
-    desired.set('Spine', this._desired('Spine', frameYZ(y, z, new THREE.Quaternion()), new THREE.Quaternion()));
+    const fTorso = frameYZ(y, z, new THREE.Quaternion());
+    const chestUp = y.clone(), chestFwd = z.clone();
     this._axes(s.head, y, z); z.negate();
-    desired.set('Head', this._desired('Head', frameYZ(y, z, new THREE.Quaternion()), new THREE.Quaternion()));
+    const fHead = frameYZ(y, z, new THREE.Quaternion());
+    // The pelvis tips a little with the trunk, the rest of the bend and twist runs up the spine.
+    const part = (name, from, to, t) => desired.set(name, this._desired(name, new THREE.Quaternion().slerpQuaternions(from, to, t), new THREE.Quaternion()));
+    part('Hips', fHips, fTorso, 0.14);
+    part('Spine', fHips, fTorso, 0.42);
+    part('Spine1', fHips, fTorso, 0.74);
+    part('Spine2', fHips, fTorso, 1);
+    part('Neck', fTorso, fHead, 0.45);
+    part('Head', fTorso, fHead, 1);
 
     // Legs: segment direction = pivot -y in world; bend axis = cross(thigh, shin), fallback the body's left.
     const leftW = new THREE.Vector3(-1, 0, 0).applyQuaternion(s.root.quaternion);
@@ -356,7 +392,11 @@ export class SkinnedPlayer {
       desired.set(`${side}UpLeg`, this._desired(`${side}UpLeg`, frameYX(dT, axis, new THREE.Quaternion()), new THREE.Quaternion()));
       desired.set(`${side}Leg`, this._desired(`${side}Leg`, frameYX(dS, axis, new THREE.Quaternion()), new THREE.Quaternion()));
       this._axes(leg.foot, y, z); z.negate();
-      desired.set(`${side}Foot`, this._desired(`${side}Foot`, frameYZ(y, z, new THREE.Quaternion()), new THREE.Quaternion()));
+      const fFoot = frameYZ(y, z, new THREE.Quaternion());
+      desired.set(`${side}Foot`, this._desired(`${side}Foot`, fFoot, new THREE.Quaternion()));
+      // Heel up, toes flat on the floor; in the air they only relax.
+      this._axes(s.root, y, z); z.negate();
+      part(`${side}ToeBase`, fFoot, frameYZ(y, z, new THREE.Quaternion()), leg.inAir ? 0.35 : 0.9);
     }
 
     // Arms: direction = pivot -y; bend axis = cross(upper, fore), fallback perpendicular to the arm in the forward plane.
@@ -370,6 +410,13 @@ export class SkinnedPlayer {
       if (axis.lengthSq() < 1e-4) axis.crossVectors(dU, fwdW);
       if (axis.lengthSq() < 1e-4) axis.set(0, restAxisSign, 0);
       axis.normalize();
+      // Shoulder blade: lifts with a raised arm, slides forward with a reaching one.
+      const out = side === 'Left' ? 1 : -1;
+      const lift = THREE.MathUtils.smoothstep(dU.dot(chestUp), -0.35, 0.9) * 0.3;
+      const reach = dU.dot(chestFwd) * 0.14;
+      desired.set(`${side}Shoulder`, new THREE.Quaternion().setFromAxisAngle(chestFwd, out * lift)
+        .multiply(this._q.setFromAxisAngle(chestUp, -out * reach))
+        .multiply(desired.get('Spine2')).multiply(this.bladeRest[side]));
       desired.set(`${side}Arm`, this._desired(`${side}Arm`, frameYX(dU, axis, new THREE.Quaternion()), new THREE.Quaternion()));
       desired.set(`${side}ForeArm`, this._desired(`${side}ForeArm`, frameYX(dF, axis, new THREE.Quaternion()), new THREE.Quaternion()));
       // Hand. Racket hand: the handle (solver hand -y, toward the racket head) runs across the
@@ -397,6 +444,9 @@ export class SkinnedPlayer {
       if (side === 'Right') { this._handWorld = qH; this._palmDir = dH; this._palmLat = latH; this._palmN = N; }
     }
 
+    const curl = Math.max(s.moodKey === 'won' ? s.moodW : 0, 0.3 * s.serveW);
+    for (const f of this.curl) f.bone.quaternion.copy(f.base).multiply(this._q.setFromAxisAngle(f.axis, f.max * curl));
+
     // Apply: walk the hierarchy so each local rotation is relative to the parent's actual world rotation.
     const applyBone = (bone, parentWorld) => {
       let world;
@@ -411,14 +461,51 @@ export class SkinnedPlayer {
     };
     const armatureWorld = this.armature.getWorldQuaternion(new THREE.Quaternion());
     applyBone(b.Hips, armatureWorld);
+    this.root.updateMatrixWorld(true);
+
+    if (s.serveW > 0.02) this._holdBall(ball, s.serveW, chestFwd, applyBone);
 
     // Racket: make its world orientation equal the solver hand's (handle along -y, strings +z).
-    this.root.updateMatrixWorld(true);
     const handWorld = b.RightHand.getWorldQuaternion(new THREE.Quaternion());
     this.racketHolder.quaternion.copy(handWorld).invert().multiply(this._handWorld);
     // The racket's origin is the butt of the grip; place it where the Blender grip pose has it.
     const offsetW = new THREE.Vector3().addScaledVector(this._palmLat, GRIP_BUTT.lat).addScaledVector(this._palmDir, GRIP_BUTT.fwd).addScaledVector(this._palmN, GRIP_BUTT.out);
     const sc = new THREE.Vector3(); b.RightHand.getWorldScale(sc);
     this.racketHolder.position.copy(offsetW).applyQuaternion(handWorld.clone().invert()).divideScalar(sc.x);
+  }
+  /**
+   * Before a serve: bend the free arm so that the ball rests in the hand (two-bone IK on the
+   * character's own arm, blended over the solver's arm by `w`).
+   */
+  _holdBall(ball, w, chestFwd, applyBone) {
+    const b = this.bones;
+    const [la, lb] = this.armLen;
+    const shoulder = b.LeftArm.getWorldPosition(new THREE.Vector3());
+    // The wrist stays short of the ball (the ball sits in the fingers), under it.
+    const target = new THREE.Vector3(ball.x, ball.y - 0.05, ball.z);
+    const to = target.clone().sub(shoulder);
+    const dist = Math.min(Math.max(to.length() - 0.1, 0.15), la + lb - 0.01);
+    to.normalize();
+    // Elbow hangs down and a little behind.
+    const pole = new THREE.Vector3(0, -1, 0).addScaledVector(chestFwd, -0.35);
+    pole.addScaledVector(to, -pole.dot(to)).normalize();
+    const cosA = Math.min(1, Math.max(-1, (la * la + dist * dist - lb * lb) / (2 * la * dist)));
+    const dU = to.clone().multiplyScalar(cosA).addScaledVector(pole, Math.sqrt(1 - cosA * cosA));
+    const elbow = shoulder.clone().addScaledVector(dU, la);
+    const dF = shoulder.clone().addScaledVector(to, dist).sub(elbow).normalize();
+    const axis = new THREE.Vector3().crossVectors(dU, dF).normalize();
+    const mix = (name, q) => { const cur = this._world.get(name); this._world.set(name, cur.clone().slerp(q, w)); };
+    mix('LeftArm', this._desired('LeftArm', frameYX(dU, axis, new THREE.Quaternion()), new THREE.Quaternion()));
+    mix('LeftForeArm', this._desired('LeftForeArm', frameYX(dF, axis, new THREE.Quaternion()), new THREE.Quaternion()));
+    // Palm up under the ball.
+    const palm = this.palm.Left;
+    const dH = target.clone().sub(shoulder.clone().addScaledVector(to, dist)).normalize();
+    const n = new THREE.Vector3(0, 1, 0).addScaledVector(dH, -dH.y);
+    if (n.lengthSq() < 1e-4) n.copy(chestFwd);
+    n.normalize();
+    const lat = new THREE.Vector3().crossVectors(n, dH).multiplyScalar(palm.s).normalize();
+    mix('LeftHand', this._desired('LeftHand', frameYX(dH, lat, new THREE.Quaternion()), new THREE.Quaternion()));
+    applyBone(b.LeftArm, b.LeftArm.parent.getWorldQuaternion(new THREE.Quaternion()));
+    b.LeftArm.updateMatrixWorld(true);
   }
 }

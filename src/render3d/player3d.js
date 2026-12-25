@@ -108,20 +108,38 @@ for (const k of [...FOREHAND, ...BACKHAND]) {
   if (new THREE.Vector3().crossVectors(k.W, k.R).dot(k.N) > 0) k.N.negate();
 }
 
+/** Between rallies: a clenched fist and head up for the winner, dropped shoulders for the loser. */
+const MOODS = {
+  won: { E: v3(0.35, -0.9, -0.25), W: v3(0.25, 0.1, -0.95), R: v3(-0.1, 0.9, -0.35), N: v3(-0.7, 0, -0.7), LE: v3(-0.45, -0.55, -0.7), LW: v3(0.25, 0.92, -0.3), yaw: 0, shoulders: 0.12, pitch: 0.02, drop: 0, wide: 0.05, knee: 0.1, step: 0 },
+  lost: { E: v3(0.22, -0.97, 0.08), W: v3(0.12, -0.95, -0.3), R: v3(0.1, -0.5, -0.86), N: v3(-0.95, -0.1, -0.05), LE: v3(-0.2, -0.98, 0.05), LW: v3(-0.05, -0.97, -0.22), yaw: 0, shoulders: 0, pitch: 0.3, drop: 0, wide: 0, knee: 0.08, step: 0 },
+};
+for (const k of Object.values(MOODS)) if (new THREE.Vector3().crossVectors(k.W, k.R).dot(k.N) > 0) k.N.negate();
+
 function makePose() {
   const p = { yaw: 0, shoulders: 0, pitch: 0, drop: 0, wide: 0, knee: 0, step: 0 };
   for (const k of VEC_KEYS) p[k] = new THREE.Vector3();
   return p;
 }
 
+/**
+ * Timing of the stroke, per channel. A stroke is a chain: the hips turn first, the shoulders
+ * follow, then the elbow, the forearm and last the racket, which is still laid back late in the
+ * downswing and whips through the ball. All of them are on the contact pose at contact, moving
+ * at full speed. DOWN is the exponent of the downswing (higher = later and faster into
+ * the ball), THROUGH the one of the follow-through (higher = spends its speed sooner).
+ */
+const DOWN = { yaw: 1.15, shoulders: 1.35, E: 1.45, W: 1.75, R: 2.4, N: 2.4 };
+const THROUGH = { yaw: 1.5, shoulders: 1.7, E: 1.8, W: 1.9, R: 2.1, N: 2.1 };
+const stage = (i, u, k) => (i === 0 ? Math.pow(u, DOWN[k] ?? 1.25) : i === 1 ? 1 - Math.pow(1 - u, THROUGH[k] ?? 1.5) : smooth(u));
+
 /** Interpolate a keyframe list at time t (0..1) into `out`. */
 function sampleKeys(keys, t, out) {
   let i = 0;
   while (i < keys.length - 2 && t > keys[i + 1].t) i++;
   const a = keys[i], b = keys[i + 1];
-  const u = smooth(clamp((t - a.t) / (b.t - a.t), 0, 1));
-  for (const k of VEC_KEYS) nlerp(a[k], b[k], u, out[k]);
-  for (const k of NUM_KEYS) out[k] = lerp(a[k], b[k], u);
+  const u = clamp((t - a.t) / (b.t - a.t), 0, 1);
+  for (const k of VEC_KEYS) nlerp(a[k], b[k], stage(i, u, k), out[k]);
+  for (const k of NUM_KEYS) out[k] = lerp(a[k], b[k], stage(i, u, k));
   return out;
 }
 
@@ -166,6 +184,11 @@ export class PlayerModel {
     this.prep = 0;
     this.prepSide = 1;
     this.time = 0;
+    /** Weight of the between-rallies pose and which one; the serve pose weight. */
+    this.moodW = 0; this.moodKey = null; this.serveW = 0;
+    /** Smoothed acceleration of the body (world), for the lean into starts and stops. */
+    this.accX = 0; this.accZ = 0; this.pvx = 0; this.pvz = 0;
+    this.gazeYaw = 0; this.gazePitch = 0;
     this.pose = makePose();
     this.prepPose = makePose();
 
@@ -361,8 +384,11 @@ export class PlayerModel {
     // Racket preparation: as soon as it is this player's ball, on the side the ball is.
     // Backhand for a ball on the left half of the court, forehand on the right half
     // (a right-hander), so the player prepares and turns early, before the ball is beside him.
-    const prepT = ball.inPlay && myTurn && swingT < 0 ? 1 : 0;
-    if (prepT > 0) this.prepSide = ball.x < COURT.W / 2 ? -1 : 1;
+    const serving = p.mood === 'serve';
+    this.serveW = ease(this.serveW, serving ? 1 : 0, dt, serving ? 6 : 14);
+    const prepT = (ball.inPlay && myTurn && swingT < 0) || serving ? 1 : 0;
+    if (serving) this.prepSide = p.swingSide;
+    else if (prepT > 0) this.prepSide = ball.x < COURT.W / 2 ? -1 : 1;
 
     const rate = 10;
     this.run = ease(this.run, runT, dt, rate);
@@ -396,12 +422,22 @@ export class PlayerModel {
         this.prepPose.yaw *= 1 - 0.3 * run;
         this.prepPose.shoulders *= 1 - 0.3 * run;
         // The staggered stance is taken on arrival, not stepped into before the run starts.
+        if (serving) { this.prepPose.yaw = -this.prepSide * 1.15; this.prepPose.shoulders *= 0.5; this.prepPose.pitch *= 0.5; }
         const near = 1 - clamp((distToTarget - 0.3) / 0.6, 0, 1);
         this.prepPose.step *= (1 - run) * near;
         this.prepPose.wide *= (1 - run) * near;
         this.prepPose.knee *= 1 - 0.5 * run;
         blendPose(pose, this.prepPose, this.prep);
       }
+    }
+    // Between rallies: the result of the last one.
+    const mood = p.mood === 'won' || p.mood === 'lost' ? p.mood : null;
+    if (mood) this.moodKey = mood;
+    this.moodW = ease(this.moodW, mood && swingT < 0 ? 1 : 0, dt, mood ? 5 : 9);
+    if (this.moodW > 0.01) {
+      blendPose(pose, MOODS[this.moodKey], this.moodW * (1 - 0.5 * run));
+      if (this.moodKey === 'won') pose.LW.y += Math.sin(this.time * 13) * 0.22 * this.moodW;
+      pose.LW.normalize();
     }
     // Ball height at contact: low balls pull the arm and the body down,
     // high balls (volleys) bring the extended arm up to shoulder height with the body upright.
@@ -587,8 +623,9 @@ export class PlayerModel {
     const stepBob = (swingMax >= 0 ? Math.sin(Math.PI * swingMax) * 0.012 * (0.5 + run) : 0) * (1 - jogW);
 
     // ------------------------------------------------ body height and torso
-    const waiting = ball.inPlay && swingT < 0 && run < 0.15;
-    const breathe = waiting ? Math.sin(this.time * 2.2) * 0.006 : 0;
+    // Waiting for the opponent's stroke the player stays on the balls of the feet, never still.
+    const alert = ball.inPlay && swingT < 0 && !myTurn ? 1 - clamp(run / 0.2, 0, 1) : 0;
+    const breathe = Math.sin(this.time * 2.2) * 0.004 + alert * Math.sin(this.time * 7.5) * 0.008;
     const stanceDrop = 0.07;
     const kneeDrop = pose.knee * 0.22;
     // Lower the hips when the feet are far apart so the legs can reach (lunge).
@@ -596,10 +633,20 @@ export class PlayerModel {
     const spreadDrop = clamp((spread - 0.5) * 0.35, 0, 0.22);
     this.hips.position.y = this.dims.hipsY - stanceDrop - run * 0.04 - pose.drop - kneeDrop - spreadDrop - lowBall * 0.05 + stepBob + breathe + hop - sink - dip - jogDip;
 
+    // The trunk leans into a start and back against a stop, and the shoulders turn against the
+    // striding legs.
+    if (dt > 1e-5 && !jumped) {
+      this.accX = ease(this.accX, clamp((p.vx - this.pvx) / dt, -14, 14), dt, 9);
+      this.accZ = ease(this.accZ, clamp((p.vz - this.pvz) / dt, -14, 14), dt, 9);
+    }
+    this.pvx = p.vx; this.pvz = p.vz;
+    const accF = this.accX * fwdW.x + this.accZ * fwdW.z, accR = this.accX * rightW.x + this.accZ * rightW.z;
+    const free = inStroke ? 0.3 : 1;
+    const legPhase = clamp(((this.feet[1].pos.x - this.feet[0].pos.x) * fwdW.x + (this.feet[1].pos.z - this.feet[0].pos.z) * fwdW.z) / 0.9, -1, 1);
     this.torso.rotation.set(0, 0, 0);
-    this.torso.rotation.y = pose.shoulders;
-    this.torso.rotation.x = -(pose.pitch + fwd * 0.2 + bwd * 0.05 + lunge * 0.12 + lowBall * 0.2);
-    this.torso.rotation.z = -lat * 0.18 - this.lungeX * lunge * 0.15;
+    this.torso.rotation.y = pose.shoulders + legPhase * 0.2 * run * free;
+    this.torso.rotation.x = -(pose.pitch + fwd * 0.2 + bwd * 0.05 + lunge * 0.12 + lowBall * 0.2 + clamp(accF * 0.022, -0.16, 0.2) * free);
+    this.torso.rotation.z = -lat * 0.18 - this.lungeX * lunge * 0.15 - clamp(accR * 0.016, -0.14, 0.14) * free;
     // Eyes on the ball when it is ours, before and through the stroke; while waiting on the T, watch the
     // opponent to read the shot. Yaw then pitch from the eyes toward the target (the eyes do the rest).
     this.head.rotation.order = 'YXZ';
@@ -611,12 +658,16 @@ export class PlayerModel {
       const horiz = Math.hypot(dx, dz) || 0.01;
       let relYaw = Math.atan2(-dx, -dz) - this.facing - this.torso.rotation.y;
       relYaw = Math.atan2(Math.sin(relYaw), Math.cos(relYaw));
-      this.head.rotation.y = clamp(relYaw * (watch === ball ? 0.9 : 0.85), -1.25, 1.25);
-      this.head.rotation.x = clamp(-this.torso.rotation.x * 0.85 + Math.atan2(dy, horiz) * 0.9, -0.95, 0.6);
+      this.gazeYaw = ease(this.gazeYaw, clamp(relYaw * (watch === ball ? 0.9 : 0.85), -1.25, 1.25), dt, 16);
+      this.gazePitch = ease(this.gazePitch, clamp(-this.torso.rotation.x * 0.85 + Math.atan2(dy, horiz) * 0.9, -0.95, 0.6), dt, 16);
     } else {
-      this.head.rotation.y = 0;
-      this.head.rotation.x = -this.torso.rotation.x * 0.85;
+      // Serving: eyes on the front wall. After a rally: the loser looks at the floor.
+      const lost = this.moodKey === 'lost' ? this.moodW : 0;
+      this.gazeYaw = ease(this.gazeYaw, clamp(-this.serveW * (this.facing + this.torso.rotation.y) * 0.75, -1.25, 1.25), dt, 7);
+      this.gazePitch = ease(this.gazePitch, -this.torso.rotation.x * 0.85 * (1 - lost) - 0.35 * lost, dt, 7);
     }
+    this.head.rotation.y = this.gazeYaw;
+    this.head.rotation.x = this.gazePitch;
 
     // ------------------------------------------------ legs (IK to the feet)
     const cosF = Math.cos(this.facing), sinF = Math.sin(this.facing);
@@ -634,6 +685,8 @@ export class PlayerModel {
       if (ft.jogSwing >= 0) toe += 0.45 * Math.sin(Math.PI * ft.jogSwing) * jogW;
       if (airborne && ft.swing < 0) toe += 0.3 * hop / this.hopCfg.height;
       if (!frontFoot && (pose.step > 0.3 || lunge > 0.3)) toe += 0.45 * Math.max(pose.step, lunge);
+      leg.toe = toe;
+      leg.inAir = ft.swing >= 0 || airborne;
       // The foot pivots about the ankle, so a lifted heel raises the ankle by the toe lever; the toes stay on the floor.
       const footLocal = this._w.set(localX, ft.pos.y + this.dims.ankle + this.dims.toeLen * Math.sin(toe), localZ);
       this._poseLeg(leg, hipLocal, footLocal, toe);
@@ -641,14 +694,13 @@ export class PlayerModel {
 
     // ------------------------------------------------ arms
     this._poseArm(this.arms[1], pose.E, pose.W, pose.R, pose.N);
-    const pump = fwd * 0.5 + bwd * 0.3;
-    if (pump > 0.02 && swingT < 0 && this.prep < 0.3) {
-      const s = Math.sin(this.time * 9) * pump;
-      const LE = this._x.set(-0.35, -0.8 + s * 0.3, -0.3 - s * 0.6).normalize();
-      const LW = this._y.set(-0.1, -0.3 + s * 0.2, -0.95).normalize();
-      this._poseArm(this.arms[0], LE, LW, null, null);
-    } else {
-      this._poseArm(this.arms[0], pose.LE, pose.LW, null, null);
+    // The free arm swings with the opposite leg on a run, blended in and out with the speed.
+    const pump = swingT < 0 ? run * (1 - this.prep) * (1 - this.moodW) : 0;
+    if (pump > 0.02) {
+      const s = legPhase;
+      pose.LE.lerp(this._tmp.set(-0.35, -0.8 + Math.abs(s) * 0.2, -0.05 - s * 0.75).normalize(), pump).normalize();
+      pose.LW.lerp(this._tmp.set(0.12, -0.05 + s * 0.45, -0.95).normalize(), pump).normalize();
     }
+    this._poseArm(this.arms[0], pose.LE, pose.LW, null, null);
   }
 }

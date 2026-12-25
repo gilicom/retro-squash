@@ -34,7 +34,7 @@ camera looking down −z, which matches).
                    └──► core/game.js ─────────────┴─► input/input.js   audio/sound.js │
                            │        │                                                 │
                            │        └─► render3d/renderer3d.js
-                           │             (court3d, body3d, player3d, skinned-player, racket3d, textures)
+                           │             (court3d, lightbake, floor3d, arena3d, effects3d, player3d, skinned-player, kit-material, ...)
                            ▼
                     ┌───────────────────────────── pure core ─────────────────────────┐
                     │ core/match.js                                                   │

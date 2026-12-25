@@ -16,20 +16,32 @@ starting (the earlier 2-D canvas renderer was removed).
 ## 3D renderer (`src/render3d/`)
 
 Built on Three.js (r170). Output is sRGB with ACES filmic tone mapping,
-PCF soft shadow maps and MSAA.
+filtered shadow maps and MSAA.
 
 ### Scene (`court3d.js`)
 
 | Element | Implementation |
 | --- | --- |
-| Floor | Plane with a procedurally drawn maple plank texture (`textures.woodTexture`): 56 planks, staggered joints, grain streaks; `MeshStandardMaterial`, roughness 0.42, anisotropic filtering. |
-| Walls | Planes with a plaster noise texture multiplied over off-white; side walls slightly darker. |
-| Markings | Every line is a thin **raised bar** (`bar(a, b, normal)`): a 5 cm × 4 mm box oriented by a basis matrix, lifted 1 mm off its surface. No z-fighting, correct perspective, casts nothing. Includes the diagonal side-wall out lines. |
-| Tin | Dark box with the red top line. |
-| Glass back wall | Transparent `MeshPhysicalMaterial` plane, corner posts, top beam, sill and two slim glass fins at the panel joints (deliberately **not** at the centre, which would hide the ball). |
-| Ceiling | Dark plane with three emissive light panels. |
-| Surround | A large back-face box in near-black so the court reads as an arena interior. |
-| Lights | Hemisphere (0.75) + one shadow-casting directional key light from above-behind the camera (2048² map, bias −0.0004, normal bias 0.02, radius 3) + two warm point fills under the ceiling. |
+| Floor (`floor3d.js`) | One maple texture for the whole court (`textures.woodTexture`, 76 boards, no repeats so no seam), lit by its light map. The red lines are computed in the shader from the floor position, sharp at any distance. A **mirror pass** renders the scene from below the floor into a small target (half resolution, at most 640 px); the shader smears it vertically and weights it by the Fresnel term, which gives the lacquer sheen. Shadows fall on a separate shadow-only plane. |
+| Walls | Planes with their own plaster texture each (fine tooth, mottling, old ball marks), lit by light maps. Side walls carry a shadow-only plane up to 2.6 m. |
+| Wall markings | Flat 5 cm strips (`bar(a, b, normal)`) lifted 4 mm off the surface, including the diagonal side-wall out lines. |
+| Tin | Painted panel with the game's name, 2 cm proud of the wall, red top line. |
+| Glass back wall | A faint sheen texture, hairline panel joints and a thin translucent out line: it stands between the camera and the players, so it must not hide them. Corner posts, beam, sill. |
+| Ceiling | Dark plane with eight light panels in two rows. |
+| Arena (`arena3d.js`) | Raked stands with a blurred, dim crowd on both sides, hall floor and lamps; unlit textures, seen past the court's edges. |
+
+### Light (`lightbake.js`)
+
+The court is an empty box lit by rectangular panels, so its light is **computed at start-up**
+instead of approximated with real-time lamps: the surfaces are split into 0.8 m patches, the
+panels light them, four bounces are exchanged between them (radiosity), and the result is gathered
+into a small half-float light map per surface (24-36 texels a side, about 25 ms on a desktop). This is
+where the darker corners, the brighter middle of the walls and the warm floor bounce come from.
+The court's materials are then unlit (`MeshBasicMaterial` + `lightMap`) and cost almost nothing.
+
+Players, rackets, ball and the metal frame are lit by an environment map captured from the same
+solution (PMREM of a box with the baked average colours and the panels), one shadow-casting key
+light from above (2048² map fitted to the court) and a weak cool rim light.
 
 ### Players (`player3d.js`)
 
@@ -103,6 +115,18 @@ preparation comes from backhand volley frames: elbow bent across the chest at
 shoulder height, racket head up and back behind the head, free arm bent in
 front. The swing lasts 0.5 s; the ball is launched at t = 0 by the
 simulation, so contact at t = 0.24 is 0.12 s later.
+
+**Stroke timing** (`DOWN`, `THROUGH` in player3d.js): the channels do not move together. Hips
+lead, shoulders follow, then elbow, forearm and last the racket, which is still laid back late
+in the downswing and whips through the ball (progress = u^p with p from 1.15 for the hips to 2.4 for
+the racket). Every channel is on the contact pose at contact and at its highest speed there,
+then spends it in the follow-through; earlier the swing eased to a stop at the ball.
+
+**Between and around strokes**: the trunk leans into a start and back against a stop (smoothed
+acceleration), the shoulders and the free arm swing against the striding legs, the gaze moves
+smoothly, a waiting player bobs on the balls of the feet. `Player.mood` ('serve', 'won', 'lost', set by the
+match) drives the serve stance, a fist and raised head after a won rally, dropped
+shoulders after a lost one.
 
 **Preparation while running**: as soon as it is a player's ball (the game
 passes `referee.turn` to the renderer), the racket arm takes the frame-1
@@ -202,10 +226,13 @@ bend axis (knee/elbow axis = cross of the two segments, with a fallback
 when straight), and the matching bone is rotated so that its rest direction
 and rest bend axis land on them: `world = frame(solved) · frame(rest)⁻¹ ·
 restWorld`, applied top-down so each local rotation is relative to the
-parent's actual rotation. Hips take the solver's position and facing; Spine
-takes the torso, Head the head, feet keep flat and follow the solver's foot
-frame. Untouched bones (clavicles, neck, upper spine, toes, fingers) keep
-their rest pose; the racket-hand fingers are curled once around the grip.
+parent's actual rotation. Hips take the solver's position and facing; What
+the solver keeps rigid is spread over the bones a body has: the trunk's lean and twist
+runs up Hips 14 %, Spine 42 %, Spine1 74 %, Spine2 100 %, the neck takes 45 % of the head
+turn, the shoulder blades lift with a raised arm and slide forward with a reaching one, the
+toes stay flat while the heel lifts. The racket-hand fingers are exported around the grip; the
+free hand curls into a fist after a won rally and, before a serve, holds the ball
+(`_holdBall`, two-bone IK on the character's own arm).
 The racket hangs from the right hand bone with the correction that makes
 its world orientation equal the solver's hand (handle along the forearm,
 strings facing the solver's palm normal).
@@ -227,32 +254,36 @@ through the MCP connection from `docs/design/character-brief.md`:
   Hair is a solidified cap of scalp faces; eyes are MakeHuman's eye helper
   spheres with small iris spheres; headband and wristbands are tori weighted
   to the head and hand bones.
-- Kit colours: the textures are painted as black cloth with lime accents
-  (grey and white details on the shoes), and at load time the renderer
-  recolours each piece on its own, like a real player's kit bought piece by
-  piece (`KITS` in skinned-player.js: cloth, accent and outsole per piece).
-  You: lime shirt with black piping, navy shorts with a lime stripe, white
-  shoes with a navy swoosh and a lime sole. Computer: orange shirt with white
-  piping, black shorts, blue shoes with white trim and a white sole. The
-  shirt carries the team colour so the players stay telling apart; the hair
-  colour is set per player; skin and eyes are left alone. The Xbot mannequin
-  is the fallback and is tinted as a whole.
+- Kit colours (`KITS` in skinned-player.js: cloth, accent and outsole per piece): you wear a lime
+  shirt with navy panels, navy shorts, white shoes; the computer an orange shirt with white
+  panels, black shorts, blue shoes. The shirt carries the team colour so the players stay telling
+  apart; hair and skin tone are set per player.
+- The shirt and shorts are painted **in 3D** (`kit-material.js`): the shader computes the design
+  (side panels, raglan stripe, cuff, tonal hem pattern, chest mark, back number) from the
+  garment's rest-pose position, plus a soft fold relief. No UV seams, sharp at any distance, no
+  texture memory except the small number canvas. The shoes still recolour their painted texture
+  (black cloth, lime accent). The Xbot mannequin is the fallback and is tinted as a whole.
 
 The Blender scene is kept in `tools/blender/squash-assets.blend`
 (git-ignored, large) for further work. Any other Mixamo-rig character can
 replace the player: drop a GLB into `public/models/` and point
 `CHARACTER_URL` at it. (Ready Player Me's avatar CDN no longer resolves.)
 
-### Ball and effects (`renderer3d.js`)
+### Ball and effects (`effects3d.js`)
 
-- Ball: 5 cm black club ball with a soft rubber clearcoat, casts a shadow,
-  plus a soft **contact blob** on the floor whose size and opacity follow the
-  height, plus six fading dark **ghost spheres** sampled from the trail.
-- T marker: a ring sprite on the floor that fades in during play and pulses
-  when the human is away from the T.
-- Effects: `kind: 'ring'` (camera-facing expanding ring at racket contact) and
-  `kind: 'mark'` (small dark disc on the wall at the impact point, oriented to
-  that wall). The renderer creates/disposes meshes lazily per effect record.
+`BallEffects` owns everything transient; all of it is pooled. `Match.effects` is a list of events
+since the last frame (`{x, y, z, kind: 'mark' | 'floor' | 'ring', speed}`) that the renderer empties.
+
+- Ball: 5 cm black club ball, stretched along its flight with speed and squashed for a moment
+  against whatever it hits.
+- Streak: a tapered camera-facing ribbon through the last 15 positions, in the colour of the player
+  who hit it, stronger with speed.
+- Impacts: a ring and dust on the floor, dust off the walls, a flash ring and sparks on the
+  strings, all scaled by the ball speed. The last 60 ball marks stay on the walls.
+- Contact shadows: a soft blob under the ball, under each foot (fading as it lifts) and under
+  each body, on top of the shadow map.
+- T marker: a ring on the floor that fades in during play and pulses when the human is away
+  from the T.
 
 ### Camera
 
@@ -262,14 +293,18 @@ looks at a point near the front wall, then **fits the field of view**: it
 measures the angular extent of the eight court corners in camera space, pitches
 the camera to centre them, and sets `fov` from the larger of the vertical span
 and the horizontal span converted through the aspect ratio. A small extra tilt
-leaves room for the HUD. During play the camera drifts up to 32 cm sideways
-toward the ball for parallax.
+leaves room for the HUD. During play the camera drifts up to 38 cm sideways
+toward the ball while turning back to the middle of the court (an orbit, not a
+pan), and hard strokes give it a kick of up to 4.5 cm.
 
 `floorPoint` ray-casts the pointer through the camera against the plane y = 0.
 
 ## Performance notes
 
-- One directional shadow map, ~40 draw calls, no post-processing: runs at 60 fps
-  on mid-range phones. Pixel ratio is capped at 2.
+- Measured on Intel integrated graphics at 1280 × 760, pixel ratio 1.5: 9.3 ms per frame with the
+  floor reflection, 5.5 ms on the step without it. Pixel ratio is capped at 2.
+- **Adaptive quality** (`Renderer3D._adapt`): when the median frame is longer than 21 ms the
+  renderer steps down (resolution ×0.8, then no reflection, then ×0.62). Each step is a trial: if the
+  frame time does not improve by 12 %, the GPU is not what is slow, and the step is taken back.
 - Textures are generated once on a canvas (no network requests).
 - `document.hidden` pauses the game, so background tabs do not burn battery.

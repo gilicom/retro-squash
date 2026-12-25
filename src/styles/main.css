@@ -44,6 +44,15 @@ html, body {
   cursor: crosshair;
 }
 
+/* Soft vignette over the picture: darker corners, eyes on the court. */
+#stage::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  background: radial-gradient(ellipse at 50% 55%, rgba(4, 6, 10, 0) 58%, rgba(4, 6, 10, 0.42) 100%);
+}
+
 #stage canvas {
   position: absolute;
   inset: 0;
@@ -238,6 +247,7 @@ body.touch #touchButtons { display: flex; }
 #touchButtons button {
   width: 76px;
   height: 76px;
+  padding: 0;
   border-radius: 50%;
   font-size: 13px;
   font-weight: 700;

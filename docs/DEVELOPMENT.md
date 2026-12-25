@@ -104,6 +104,18 @@ throttled background tabs):
 Example: `dev/poses.html?side=1&phase=0.22&cam=35&ballY=0.3`. Put reference
 photographs in `ref/` (git-ignored) and compare.
 
+### Contact sheets of the running game
+
+`dev/sheet.js` captures close-ups inside the real court: `sheet([...])` waits for moments of a live
+match, `script([...])` poses a player from made-up state (works in a hidden tab). From the console
+of the game page:
+
+```js
+const { sheet, script } = await import('/dev/sheet.js');
+squash.startDemo();
+await sheet([{ t: 0, az: 150, at: (p) => p.swing > 0.72 && p.swing < 0.8 }]);
+```
+
 ## Conventions
 
 - ES modules, no transpilation, no framework. Plain classes and functions.

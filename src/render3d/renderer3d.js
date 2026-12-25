@@ -6,7 +6,11 @@
  * Camera: a broadcast-style perspective from behind the glass back wall.
  * On resize the field of view is fitted so the whole court is visible in
  * portrait and landscape. The camera drifts a little toward the ball for
- * parallax.
+ * parallax and gives a small kick on hard strokes.
+ *
+ * Quality adapts: when frames take too long the drawing resolution is lowered in steps and finally
+ * the floor reflection is dropped (see {@link Renderer3D#_adapt}), so phones and integrated
+ * graphics keep a smooth picture.
  */
 import * as THREE from 'three';
 import { COURT } from '../config/court.js';
@@ -15,6 +19,8 @@ import { buildCourt } from './court3d.js';
 import { PlayerModel } from './player3d.js';
 import { SkinnedPlayer, loadCharacter, KITS } from './skinned-player.js';
 import { loadRacketModel } from './racket-model.js';
+import { ringTexture } from './textures.js';
+import { BallEffects } from './effects3d.js';
 
 /** Rigged character used for the players (Mixamo rig), built in Blender from docs/design/character-brief.md. */
 const CHARACTER_URL = `${import.meta.env.BASE_URL}models/player.glb`;
@@ -22,11 +28,17 @@ const CHARACTER_URL = `${import.meta.env.BASE_URL}models/player.glb`;
 const FALLBACK_CHARACTER_URL = `${import.meta.env.BASE_URL}models/Xbot.glb`;
 /** Racket built in Blender (docs/design); the procedural racket is the fallback. */
 const RACKET_URL = `${import.meta.env.BASE_URL}models/racket.glb`;
-import { blobTexture, ringTexture } from './textures.js';
 
 const { W, L } = COURT;
-/** Drawn ball radius (m): larger than the real 2 cm ball for readability. */
-const BALL_R = 0.05;
+/** Quality steps, best first: share of the device pixel ratio, floor reflection on/off. */
+const QUALITY = [
+  { scale: 1, mirror: true },
+  { scale: 0.8, mirror: true },
+  { scale: 0.8, mirror: false },
+  { scale: 0.62, mirror: false },
+];
+/** A median frame longer than this (ms) asks for a cheaper step. */
+const SLOW_FRAME = 21;
 
 export class Renderer3D {
   /**
@@ -37,10 +49,10 @@ export class Renderer3D {
     this.canvas = canvas;
     this.gl = new THREE.WebGLRenderer({ canvas, antialias: true, powerPreference: 'high-performance' });
     this.gl.shadowMap.enabled = true;
-    this.gl.shadowMap.type = THREE.PCFSoftShadowMap;
+    this.gl.shadowMap.type = THREE.PCFShadowMap;
     this.gl.outputColorSpace = THREE.SRGBColorSpace;
     this.gl.toneMapping = THREE.ACESFilmicToneMapping;
-    this.gl.toneMappingExposure = 1.05;
+    this.gl.toneMappingExposure = 1.0;
 
     this.scene = new THREE.Scene();
     this.scene.background = new THREE.Color(0x0a0d13);
@@ -48,7 +60,8 @@ export class Renderer3D {
     this.baseEye = new THREE.Vector3();
     this.sway = 0;
 
-    buildCourt(this.scene, this.gl);
+    this.quality = 0;
+    this.court = buildCourt(this.scene, this.gl);
 
     // Players.
     this.models = [
@@ -58,7 +71,7 @@ export class Renderer3D {
     for (const m of this.models) this.scene.add(m.root);
     this.characterReady = false;
     Promise.all([loadRacketModel(RACKET_URL), loadCharacter(CHARACTER_URL).catch(() => loadCharacter(FALLBACK_CHARACTER_URL))]).then(([, gltf]) => {
-      const looks = [{ number: 7, hair: 0x3b2a1e, kit: KITS.you }, { number: 3, hair: 0x120d0a, kit: KITS.cpu }];
+      const looks = [{ number: 7, hair: 0x3b2a1e, skin: 0xf2d2ba, kit: KITS.you }, { number: 3, hair: 0x120d0a, skin: 0xc99a78, kit: KITS.cpu }];
       const colors = [0xc6ff2e, 0xff8a3d];
       const skinned = colors.map((c, i) => new SkinnedPlayer(gltf, c, looks[i]));
       for (const m of this.models) this.scene.remove(m.root);
@@ -67,31 +80,8 @@ export class Renderer3D {
       this.characterReady = true;
     }).catch((err) => console.warn('Character model unavailable, using the procedural players', err));
 
-    // Ball: the black club ball with a soft rubber sheen.
-    this.ball = new THREE.Mesh(
-      new THREE.SphereGeometry(BALL_R, 24, 18),
-      new THREE.MeshPhysicalMaterial({ color: 0x141416, roughness: 0.4, clearcoat: 0.5, clearcoatRoughness: 0.35 }),
-    );
-    this.ball.castShadow = true;
-    this.scene.add(this.ball);
-    // Ghost trail.
-    this.ghosts = [];
-    for (let i = 0; i < 6; i++) {
-      const g = new THREE.Mesh(
-        new THREE.SphereGeometry(BALL_R * 0.9, 12, 10),
-        new THREE.MeshBasicMaterial({ color: 0x202024, transparent: true, opacity: 0.0, depthWrite: false }),
-      );
-      this.scene.add(g);
-      this.ghosts.push(g);
-    }
-    // Contact shadow blob.
-    this.blob = new THREE.Mesh(
-      new THREE.PlaneGeometry(1, 1),
-      new THREE.MeshBasicMaterial({ map: blobTexture(), transparent: true, opacity: 0.6, depthWrite: false }),
-    );
-    this.blob.rotation.x = -Math.PI / 2;
-    this.blob.renderOrder = 2;
-    this.scene.add(this.blob);
+    // Ball, streak, dust, marks and contact shadows. The streak carries the hitter's colour.
+    this.fx = new BallEffects(this.scene, [0x4f9a00, 0xe0560a]);
 
     // T marker.
     this.tRing = new THREE.Mesh(
@@ -120,10 +110,11 @@ export class Renderer3D {
     this.aimGroup.add(this.aimMesh);
     this.scene.add(this.aimGroup);
 
-    // Effects pool (hit rings and wall marks).
-    this.ringGeo = new THREE.RingGeometry(0.75, 1, 32);
-    this.markGeo = new THREE.CircleGeometry(0.06, 16);
-    this.effectMeshes = new Map();
+    /** Left out of the floor reflection. */
+    this.unmirrored = [this.tRing, this.aimGroup, ...this.fx.flat, ...this.court.glass];
+    this.frames = [];
+    this.lastFrame = 0;
+    this.trial = null;
 
     this.raycaster = new THREE.Raycaster();
     this.floorPlane = new THREE.Plane(new THREE.Vector3(0, 1, 0), 0);
@@ -137,8 +128,7 @@ export class Renderer3D {
     const w = Math.max(1, Math.round(rect.width));
     const h = Math.max(1, Math.round(rect.height));
     this.width = w; this.height = h;
-    this.gl.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
-    this.gl.setSize(w, h, false);
+    this._applyQuality();
     const cam = this.camera;
     cam.aspect = w / h;
 
@@ -203,27 +193,7 @@ export class Renderer3D {
     const turn = scene.turn ?? 0;
     for (let i = 0; i < players.length; i++) this.models[i].update(players[i], ball, dt, players[1 - i], turn === i);
 
-    // Ball, blob and trail.
-    this.ball.position.set(ball.x, Math.max(ball.y, BALL_R), ball.z);
-    const h = Math.min(ball.y, 4);
-    const bs = 0.22 + h * 0.08;
-    this.blob.position.set(ball.x, 0.004, ball.z);
-    this.blob.scale.set(bs, bs, 1);
-    this.blob.material.opacity = 0.55 * (1 - h / 4.5);
-    const tr = ball.trail;
-    for (let i = 0; i < this.ghosts.length; i++) {
-      const g = this.ghosts[i];
-      const idx = tr.length - 2 - i * 2;
-      if (idx >= 0 && ball.inPlay) {
-        const p = tr[idx];
-        g.position.set(p.x, Math.max(p.y, BALL_R), p.z);
-        g.material.opacity = 0.28 * (1 - i / this.ghosts.length);
-        const s = 1 - i * 0.1;
-        g.scale.set(s, s, s);
-      } else {
-        g.material.opacity = 0;
-      }
-    }
+    this.fx.update({ ball, effects, dt, turn, models: this.models, camera: this.camera });
 
     // T marker: visible in play, brighter when the human is away from the T.
     const human = players[0];
@@ -242,55 +212,50 @@ export class Renderer3D {
       this.aimMesh.material.opacity = 0.85 * (aim.alpha ?? 1);
     }
 
-    // Effects.
-    this._updateEffects(effects, dt);
-
     // Camera parallax toward the ball.
-    const swayTarget = (ball.x - W / 2) * 0.1;
+    const swayTarget = (ball.x - W / 2) * 0.12;
     this.sway += (swayTarget - this.sway) * Math.min(1, dt * 3);
-    this.camera.position.set(this.baseEye.x + this.sway, this.baseEye.y, this.baseEye.z);
+    this.camera.position.set(this.baseEye.x + this.sway, this.baseEye.y - this.fx.kick * 0.5, this.baseEye.z - this.fx.kick);
     this.camera.quaternion.copy(this.baseQuat);
-    this.camera.rotateY(-this.sway * 0.03);
+    this.camera.rotateY(this.sway * 0.09);   // orbit about the middle of the court, not a pan
 
+    this.court.floor.update(this.gl, this.scene, this.camera, this.unmirrored);
     this.gl.render(this.scene, this.camera);
+    this._adapt();
   }
 
-  _updateEffects(effects, dt) {
-    for (let i = effects.length - 1; i >= 0; i--) {
-      const e = effects[i];
-      e.age += dt;
-      const t = e.age / e.life;
-      let mesh = this.effectMeshes.get(e);
-      if (t >= 1) {
-        if (mesh) { this.scene.remove(mesh); mesh.material.dispose(); this.effectMeshes.delete(e); }
-        effects.splice(i, 1);
-        continue;
-      }
-      if (!mesh) {
-        const isRing = e.kind === 'ring';
-        mesh = new THREE.Mesh(
-          isRing ? this.ringGeo : this.markGeo,
-          new THREE.MeshBasicMaterial({ color: isRing ? 0xffffff : 0x3a3a3a, transparent: true, opacity: 1, side: THREE.DoubleSide, depthWrite: false }),
-        );
-        mesh.position.set(e.x, e.y, e.z);
-        if (!isRing) {
-          // Orient the mark to the wall it hit and lift it off the surface.
-          if (e.z < 0.1) mesh.position.z = 0.01;
-          else if (e.z > L - 0.1) { mesh.position.z = L - 0.01; }
-          else if (e.x < 0.1) { mesh.rotation.y = Math.PI / 2; mesh.position.x = 0.01; }
-          else if (e.x > W - 0.1) { mesh.rotation.y = -Math.PI / 2; mesh.position.x = W - 0.01; }
-        }
-        this.scene.add(mesh);
-        this.effectMeshes.set(e, mesh);
-      }
-      if (e.kind === 'ring') {
-        const s = 0.08 + 0.5 * t;
-        mesh.scale.set(s, s, s);
-        mesh.quaternion.copy(this.camera.quaternion);
-        mesh.material.opacity = 1 - t;
-      } else {
-        mesh.material.opacity = 0.55 * (1 - t);
-      }
+  /** Apply the current quality step to the drawing buffer and the floor. */
+  _applyQuality() {
+    const q = QUALITY[this.quality];
+    const ratio = Math.max(0.6, Math.min(window.devicePixelRatio || 1, 2) * q.scale);
+    this.gl.setPixelRatio(ratio);
+    this.gl.setSize(this.width, this.height, false);
+    this.court.floor.reflective = q.mirror;
+    this.court.floor.setSize(this.width * ratio, this.height * ratio);
+  }
+
+  /**
+   * Watch the frame time and step the quality down when the picture is not smooth. A step is a
+   * trial: if the next second is not clearly faster, something other than the GPU sets the
+   * pace, so the step is taken back and quality is left alone from then on.
+   */
+  _adapt() {
+    const now = performance.now();
+    const ms = now - this.lastFrame;
+    this.lastFrame = now;
+    if (this.trial === 'done' || ms > 120) return;   // a pause or a hidden tab says nothing
+    this.frames.push(ms);
+    if (this.frames.length < 75) return;
+    const median = this.frames.sort((a, b) => a - b)[this.frames.length >> 1];
+    this.frames = [];
+    if (this.trial) {
+      if (median > this.trial * 0.88) { this.quality--; this._applyQuality(); this.trial = 'done'; return; }
+      this.trial = null;
+    }
+    if (median > SLOW_FRAME && this.quality < QUALITY.length - 1) {
+      this.trial = median;
+      this.quality++;
+      this._applyQuality();
     }
   }
 
